@@ -46,6 +46,30 @@ Efferent simulates Bluetooth Low Energy (BLE) peripheral devices over a real rad
 | Docker | The mcp container **mounts the host D-Bus socket**; the BLE radio always stays on the host |
 | Not supported | macOS / Windows natively (would need a different BLE stack); without any BLE adapter the MCP service runs but nothing is transmitted |
 
+### Why Linux only
+
+The fundamental reason: Efferent does not "pretend" to be a Bluetooth device at the application layer — it runs as a **D-Bus client of BlueZ**, the Linux Bluetooth stack. The BLE peripheral role (GATT server + advertising) is a first-class citizen on Linux: the kernel's `net/bluetooth` subsystem handles the radio protocol, and the userspace `bluetoothd` daemon exposes the full `org.bluez` API over the system D-Bus — any process can register custom GATT services via `GattManager1` and control advertising precisely via `LEAdvertisingManager1`. All of Efferent's peripheral logic (FTMS characteristics, notify push, hot parameter updates, stable serial numbers) is calls against these interfaces, backed by a system-level D-Bus policy file (`/etc/dbus-1/system.d/ble-simulator.conf`) that grants non-root GATT registration. No other desktop OS offers this.
+
+Both the Microsoft Bluetooth Stack (Windows) and CoreBluetooth (macOS) are closed high-level APIs: no BlueZ D-Bus interface, no HCI-level control. Efferent's code cannot run on top of them — details below.
+
+#### Windows
+
+Windows' WinRT API (`Windows.Devices.Bluetooth`) is centered on the central role (GATT client). A peripheral-role (GATT server) API exists, but it is hardware-dependent — per [Microsoft's official FAQ](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/bluetooth-dev-faq), not all Windows devices support the Peripheral Role; whether emulation works at all depends on the adapter's firmware. Even when it does, Windows' GATT server is far weaker than BlueZ: advertising parameters and custom advertisement data are restricted, so you cannot control how the device is discovered the way `LEAdvertisingManager1` allows. And since the codebase is written against BlueZ D-Bus, it cannot run on Windows as-is; an equivalent rewrite is both hardware-limited and loses core capabilities.
+
+#### macOS
+
+macOS uses the proprietary CoreBluetooth stack. It does offer a peripheral mode (`CBPeripheralManager`), but as a closed high-level wrapper it is not on par with BlueZ: advertising is limited to the local name and service UUIDs — custom manufacturer data cannot actually be broadcast; advertising parameters and the HCI layer are not controllable; GATT behavior is subject to system policy. Efferent's core features — multiple device types, runtime hot updates, fine-grained advertising/notification control — depend on BlueZ-level openness that CoreBluetooth cannot express. There is also no D-Bus or BlueZ on macOS, so the code cannot run there.
+
+#### WSL2
+
+WSL2 is a lightweight Hyper-V virtual machine, not "Linux built into Windows", so it inherits three fundamental VM limitations:
+
+- **No radio of its own.** The Bluetooth adapter is owned exclusively by the Windows Bluetooth stack; the WSL2 VM sees no HCI device. A USB dongle can be shared in via the official usbipd-win route, but that requires detaching the adapter from Windows first — the host's Bluetooth dies while WSL uses the hardware, a fragile trade-off.
+- **No Bluetooth in the default kernel.** Microsoft's [official WSL kernel config](https://github.com/microsoft/WSL/blob/master/Microsoft/config-wsl) does not enable Bluetooth (`CONFIG_BT`); you must recompile the kernel and enable the HCI drivers. This is a long-standing community request ([microsoft/WSL#242](https://github.com/microsoft/WSL/issues/242)) with no official built-in support.
+- **Missing userspace components.** Even with a custom kernel, WSL2 ships without `bluez`/`bluetoothd`; you would install and run them manually with no official support path.
+
+In short: running Efferent in WSL2 means recompiling the kernel + USB passthrough + hand-rolling the Bluetooth userspace while the host gives up its own Bluetooth — replicating an entire Bluetooth stack inside a VM and fighting Windows for the same hardware. WSL1 shares the Windows kernel and has no Linux Bluetooth stack at all. Therefore: native Linux only.
+
 ## Architecture
 
 ```

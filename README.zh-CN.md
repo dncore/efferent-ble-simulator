@@ -46,6 +46,30 @@ Efferent 在真实蓝牙射频（Linux BlueZ）上模拟 BLE 外设：**FTMS 智
 | Docker | mcp 容器**挂载宿主机 D-Bus socket**；BLE 射频始终留在宿主机 |
 | 不支持 | macOS / Windows 原生运行（需不同 BLE 协议栈）；无 BLE 适配器时 MCP 服务可运行但无法发射 |
 
+### 为什么只有 Linux 能运行
+
+根本原因：Efferent 不是在应用层"假装"一个蓝牙设备，而是直接作为 Linux 蓝牙协议栈 **BlueZ 的 D-Bus 客户端**运行。BLE 外设角色（GATT Server + 广播）在 Linux 上是一等公民：内核 net/bluetooth 子系统负责射频协议，用户态 bluetoothd 守护进程通过系统总线 D-Bus 暴露完整的 org.bluez 接口——任何进程都可以调用 GattManager1 注册自定义 GATT 服务、通过 LEAdvertisingManager1 精细控制广播内容与参数。Efferent 的全部外设逻辑（FTMS 特征、notify 推送、参数热更新、稳定序列号）都是对这些接口的调用，并依赖系统级 D-Bus 策略文件（/etc/dbus-1/system.d/ble-simulator.conf）获得非 root 注册 GATT 的权限。这一整套机制只有 Linux 提供。
+
+Windows 的蓝牙栈（Microsoft Bluetooth Stack）与 macOS 的 CoreBluetooth 都是封闭的高层 API：既不提供 BlueZ 的 D-Bus 接口，也不开放 HCI 层控制。Efferent 的代码在架构上就无法在它们之上运行，下面逐一说明。
+
+#### 为什么 Windows 不行
+
+Windows 的 WinRT API（Windows.Devices.Bluetooth）主要面向中心角色（GATT Client，即"连接别的设备"）。外设角色（GATT Server）虽有对应接口，但[微软官方 FAQ](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/bluetooth-dev-faq)明确说明：并非所有 Windows 设备都支持 Peripheral Role，这是硬件依赖能力——绝大多数普通蓝牙适配器不具备，能否模拟完全取决于适配器固件，不可控。即便适配器支持，Windows 的 GATT Server 能力也远弱于 BlueZ：广播参数与自定义广播数据受限，无法像 LEAdvertisingManager1 那样完整控制设备被发现的方式。同时，整个项目代码基于 BlueZ D-Bus 编写，Windows 上不存在这套接口，无法直接运行；等价重写既受硬件限制、又丢失核心能力。
+
+#### 为什么 macOS 不行
+
+macOS 使用 CoreBluetooth 私有协议栈。它虽然提供外设模式（CBPeripheralManager），但作为封闭的高层封装，能力与 BlueZ 严重不对等：广播内容仅限本地名称与 service UUID，自定义厂商数据等广播负载实际无法发出；广播参数、HCI 层完全不可控；GATT 行为受系统策略约束。Efferent 的核心能力——多设备类型、运行时热更新、精细的广播与通知控制——都依赖 BlueZ 级别的底层开放，CoreBluetooth 无法表达。且 macOS 没有 D-Bus、没有 BlueZ，项目代码同样无法运行。
+
+#### 为什么 WSL2 也不行
+
+WSL2 是运行在 Hyper-V 上的轻量虚拟机，不是"Windows 里内置的 Linux"，因此它继承的是虚拟机的三大短板：
+
+- **没有自己的射频。** 蓝牙适配器在物理上被 Windows 蓝牙栈独占，WSL2 虚拟机内拿不到任何 HCI 设备。USB 蓝牙适配器虽可通过官方 usbipd-win 方案共享进 WSL2，但这要求先把适配器从 Windows 侧分离——Windows 蓝牙服务与 WSL 争抢同一块硬件，宿主机的蓝牙会随之失效，链路极其脆弱。
+- **默认内核没有蓝牙子系统。** [微软官方 WSL 内核配置](https://github.com/microsoft/WSL/blob/master/Microsoft/config-wsl)未启用蓝牙（CONFIG_BT），需要自行重新编译内核并启用 HCI 驱动。这是社区长期诉求（[microsoft/WSL#242](https://github.com/microsoft/WSL/issues/242)），至今没有官方内置支持。
+- **用户态组件不齐。** 即便换内核，WSL2 里默认也没有 bluez / bluetoothd，需要手动安装启动，没有任何官方支持路径。
+
+结论：在 WSL2 里跑 Efferent，等于自编译内核 + USB 直通 + 手动搭建蓝牙用户态，还要让宿主机先放弃蓝牙——在虚拟机里复刻一整套蓝牙协议栈并与 Windows 抢硬件，成本极高且不可维护。WSL1 则直接共享 Windows 内核，连 Linux 蓝牙栈都不存在。因此本项目只支持原生 Linux。
+
 ## 架构
 
 ```
